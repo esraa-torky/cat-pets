@@ -1,0 +1,6 @@
+.DS_Store
+.build/
+CatPets.app/
+*.iconset/
+# your own cats' photos stay on your Mac
+cats/
