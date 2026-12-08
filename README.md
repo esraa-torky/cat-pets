@@ -12,6 +12,8 @@ No photo ever leaves your computer.
 
 ## Features
 
+![The My Cats window: a cat's cartoon, its photos, name, personality and coat settings](previews/my-cats-window.png)
+
 - **Lives in the menu bar.** Show or hide the cats, change their size (Tiny to Large), give them
   treats, open My Cats or turn on Start at Login.
 - **Make your own cats.** The My Cats window lets you add cats, name them, pick a personality,
