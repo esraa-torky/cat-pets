@@ -23,8 +23,10 @@ No photo ever leaves your computer.
   the old look back.
 - **Play with them.** Click a cat to poke it, drag it to pick it up and drop it, or choose
   **Treat time! 🐟** and every cat runs to your pointer.
-- **Easy on the battery.** 30 frames a second, 15 in Low Power Mode, and nothing at all while
-  the cats are hidden or the screen is asleep. Resting cats redraw only 8 times a second.
+- **Easy on the battery.** All cats share one window that never moves; each cat is a layer inside
+  it, so macOS doesn't have to track moving windows. Walking frames are drawn once and reused,
+  resting cats redraw 8 times a second, and nothing runs while the cats are hidden or the screen
+  is asleep. 30 frames a second, 15 in Low Power Mode.
 
 ## Personalities
 

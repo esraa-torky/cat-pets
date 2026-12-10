@@ -206,33 +206,59 @@ let sampleCats: [Toon] = [
 
 // MARK: - View (handles clicks & drags)
 
-final class PetView: NSView {
-    weak var pet: Pet?
-    private var down = NSPoint.zero, offset = NSPoint.zero, dragging = false
+/// All cats live in one still, see-through window over the whole screen, each cat a layer inside it.
+/// Moving a layer is nearly free; moving a window 30 times a second keeps WindowServer and
+/// WindowManager busy. Clicks pass through the window except while the pointer is over a cat.
+var stageFrame = NSRect.zero, stageScale: CGFloat = 2
+
+final class StageView: NSView {
+    var pets: () -> [Pet] = { [] }
+    private var grabbed: Pet?, down = NSPoint.zero, offset = NSPoint.zero, dragging = false
+    var busy: Bool {
+        // never keep blocking clicks if a mouse-up went missing
+        if grabbed != nil && NSEvent.pressedMouseButtons == 0 { grabbed?.drop(); grabbed = nil; dragging = false }
+        return grabbed != nil
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func mouseDown(with e: NSEvent) {
-        let m = NSEvent.mouseLocation, f = window!.frame
-        down = m; offset = P(m.x - f.minX, m.y - f.minY); dragging = false
+        let m = NSEvent.mouseLocation
+        grabbed = pets().last { $0.hitRect.contains(m) }
+        guard let p = grabbed else { return }
+        down = m; offset = P(m.x - p.x, m.y - p.y); dragging = false
     }
     override func mouseDragged(with e: NSEvent) {
+        guard let p = grabbed else { return }
         let m = NSEvent.mouseLocation
-        if !dragging && hypot(m.x - down.x, m.y - down.y) > 4 { dragging = true; pet?.pickUp() }
-        if dragging { pet?.hold(at: P(m.x - offset.x, m.y - offset.y)) }
+        if !dragging && hypot(m.x - down.x, m.y - down.y) > 4 { dragging = true; p.pickUp() }
+        if dragging { p.hold(at: P(m.x - offset.x, m.y - offset.y)) }
     }
-    override func mouseUp(with e: NSEvent) { dragging ? pet?.drop() : pet?.poke() }
-    override func draw(_ r: NSRect) { pet?.draw(in: bounds) }
+    override func mouseUp(with e: NSEvent) {
+        guard let p = grabbed else { return }
+        dragging ? p.drop() : p.poke()
+        grabbed = nil; dragging = false
+    }
+}
+
+/// A layer that never animates on its own (we move it every frame ourselves).
+func stillLayer() -> CALayer {
+    let l = CALayer()
+    l.actions = ["position": NSNull(), "bounds": NSNull(), "contents": NSNull(), "hidden": NSNull(), "frame": NSNull()]
+    l.contentsScale = stageScale
+    return l
 }
 
 // MARK: - A cat
 
 final class Pet {
-    var toon: Toon
+    var toon: Toon { didSet { frames.removeAll(); shown = "" } }
     let id: String?
     var name: String { toon.name }
     var mood: Personality { toon.mood }
-    let window: NSWindow?      // nil for cats drawn only in previews
-    let view: PetView?
+    let layer: CALayer?        // nil for cats drawn only in previews
+    let bubbleLayer: CALayer?
+    var frames: [String: CGImage] = [:]   // walking frames, each drawn once
+    var shown = "", shownBubble: String?
     var x: CGFloat, y: CGFloat, vx: CGFloat = 0, vy: CGFloat = 0
     var dir: CGFloat = Bool.random() ? 1 : -1
     var state: Pose = .air
@@ -248,31 +274,25 @@ final class Pet {
     var t = CGFloat.random(in: 0...10)
     var bubble: String?, bubbleUntil: TimeInterval = 0
     var introduced = false
-    var lastOrigin = NSPoint(x: -99999, y: -99999)
     var nextIdleDraw: TimeInterval = 0
 
-    init(toon: Toon, id: String? = nil, x: CGFloat, y: CGFloat, desktop: Bool = true, show: Bool = true) {
+    init(toon: Toon, id: String? = nil, x: CGFloat, y: CGFloat, desktop: Bool = true) {
         self.toon = toon; self.id = id; self.x = x; self.y = y
-        guard desktop else { window = nil; view = nil; return }
-        let w = NSWindow(contentRect: NSRect(x: x, y: y, width: winW, height: winH),
-                         styleMask: .borderless, backing: .buffered, defer: true)
-        w.isOpaque = false
-        w.backgroundColor = .clear
-        w.hasShadow = false
-        w.level = .floating
-        w.isReleasedWhenClosed = false
-        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
-        let v = PetView(frame: NSRect(x: 0, y: 0, width: winW, height: winH))
-        w.contentView = v
-        window = w; view = v
-        v.pet = self
-        if show { w.orderFrontRegardless() }
+        guard desktop else { layer = nil; bubbleLayer = nil; return }
+        layer = stillLayer(); bubbleLayer = stillLayer()
+        bubbleLayer!.isHidden = true
+    }
+
+    /// Where the cat itself is on screen (for clicks).
+    var hitRect: NSRect {
+        let w = 120 * S * toon.size
+        return NSRect(x: x + winW / 2 - w / 2, y: y, width: w, height: catHeight * S)
     }
 
     // MARK: behaviour
 
     var spoke = 0
-    func say(_ s: String, for secs: TimeInterval = 2.2) { spoke += 1; bubble = s; bubbleUntil = uptime() + secs; view?.needsDisplay = true }
+    func say(_ s: String, for secs: TimeInterval = 2.2) { spoke += 1; bubble = s; bubbleUntil = uptime() + secs }
 
     func settle(_ s: Pose, _ secs: ClosedRange<Double>) { state = s; until = uptime() + .random(in: secs) }
 
@@ -375,15 +395,82 @@ final class Pet {
         }
         if state != .air && state != .held { y = floor }
 
-        // Power saving: only move the window when it actually moved, and redraw
-        // resting cats ~8 times a second instead of every frame.
-        let origin = P(x.rounded(), y.rounded())
-        if origin != lastOrigin { window?.setFrameOrigin(origin); lastOrigin = origin }
-        let moving = state == .walk || state == .air || state == .held
-        if moving || now >= nextIdleDraw {
-            view?.needsDisplay = true
+        present(now: now)
+    }
+
+    /// Puts the current picture of the cat on screen. Walking frames are drawn once and reused;
+    /// resting cats are redrawn ~8 times a second, and only jumping or held cats every frame.
+    func present(now: TimeInterval) {
+        guard let layer, let bubbleLayer else { return }
+        layer.frame = NSRect(x: (x - stageFrame.minX).rounded(), y: (y - stageFrame.minY).rounded(), width: winW, height: winH)
+
+        let blink = t.truncatingRemainder(dividingBy: 4.3) < 0.13
+        if state == .walk && !blink {
+            let steps = 16, step = Int((phase / (2 * .pi) * CGFloat(steps)).rounded()) % steps
+            let key = "\(dir > 0 ? "r" : "l")\(step)"
+            if key != shown {
+                if frames[key] == nil {
+                    let saved = phase
+                    phase = CGFloat(step) / CGFloat(steps) * 2 * .pi
+                    frames[key] = render()
+                    phase = saved
+                }
+                layer.contents = frames[key]; shown = key
+            }
+        } else if state == .air || state == .held || state == .walk || now >= nextIdleDraw || shown != "" {
+            layer.contents = render(); shown = ""
             nextIdleDraw = now + 0.12
         }
+
+        // speech bubble: its own little layer, drawn only when the words change
+        let text = now < bubbleUntil ? bubble : nil
+        if text != shownBubble {
+            shownBubble = text
+            bubbleLayer.isHidden = text == nil
+            if let text { bubbleLayer.contents = bubbleImage(text); bubbleLayer.bounds.size = bubbleSize(text) }
+        }
+        if let text {
+            let sz = bubbleSize(text)
+            bubbleLayer.frame = NSRect(x: (layer.frame.midX - sz.width / 2).rounded(),
+                                       y: (layer.frame.minY + min(catHeight * S + 4, winH - sz.height - 2)).rounded(),
+                                       width: sz.width, height: sz.height)
+        }
+    }
+
+    func render() -> CGImage? {
+        let k = stageScale
+        guard let ctx = CGContext(data: nil, width: Int(winW * k), height: Int(winH * k), bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.scaleBy(x: k, y: k)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        draw(in: NSRect(x: 0, y: 0, width: winW, height: winH), bubbles: false)
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
+    }
+
+    static let bubbleFont: [NSAttributedString.Key: Any] = [
+        .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.black]
+    func bubbleSize(_ s: String) -> NSSize {
+        let t = (s as NSString).size(withAttributes: Pet.bubbleFont)
+        return NSSize(width: ceil(t.width) + 16, height: ceil(t.height) + 8)
+    }
+    func bubbleImage(_ s: String) -> CGImage? {
+        let sz = bubbleSize(s), k = stageScale
+        guard let ctx = CGContext(data: nil, width: Int(sz.width * k), height: Int(sz.height * k), bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                  bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        ctx.scaleBy(x: k, y: k)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        let r = NSRect(x: 1, y: 1, width: sz.width - 2, height: sz.height - 2)
+        let path = NSBezierPath(roundedRect: r, xRadius: 9, yRadius: 9)
+        NSColor.white.setFill(); path.fill()
+        NSColor(white: 0, alpha: 0.25).setStroke(); path.lineWidth = 1; path.stroke()
+        (s as NSString).draw(at: P(r.minX + 7, r.minY + 3), withAttributes: Pet.bubbleFont)
+        NSGraphicsContext.restoreGraphicsState()
+        return ctx.makeImage()
     }
 
     // MARK: drawing
@@ -394,7 +481,7 @@ final class Pet {
         return h * toon.size
     }
 
-    func draw(in b: NSRect) {
+    func draw(in b: NSRect, bubbles: Bool = true) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         let catH = catHeight
 
@@ -418,7 +505,7 @@ final class Pet {
         ctx.restoreGState()
 
         // speech bubble stays readable at any cat size
-        if let s = bubble, uptime() < bubbleUntil {
+        if bubbles, let s = bubble, uptime() < bubbleUntil {
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: NSFont.systemFont(ofSize: 11, weight: .semibold), .foregroundColor: NSColor.black]
             let size = (s as NSString).size(withAttributes: attrs)
@@ -671,7 +758,7 @@ final class Pet {
             let bob = walking ? abs(sin(phase)) * 2.5 : 0
             ctx.translateBy(x: 0, y: 2 + bob)
             if state == .held { ctx.rotate(by: sin(t * 6) * 0.1) }
-            let sway = sin(t * (walking ? 6 : 2.5)) * 7
+            let sway = (walking ? sin(phase + 1) : sin(t * 2.5)) * 7
             let tl = NSBezierPath(); tl.move(to: P(-44, 48))
             tl.curve(to: P(-60 + sway, 98), controlPoint1: P(-66, 46), controlPoint2: P(-70 + sway, 76))
             tail(tl)
@@ -1475,6 +1562,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     let loginItem = NSMenuItem(title: "Start at Login", action: #selector(toggleLogin), keyEquivalent: "")
     let sizeMenu = NSMenu()
     var catsWindow: NSWindow?
+    let stageView = StageView()
+    lazy var stage: NSWindow = {
+        let w = NSWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
+        w.isOpaque = false
+        w.backgroundColor = .clear
+        w.hasShadow = false
+        w.level = .floating
+        w.isReleasedWhenClosed = false
+        w.ignoresMouseEvents = true
+        w.collectionBehavior = [.canJoinAllSpaces, .stationary, .fullScreenAuxiliary, .ignoresCycle]
+        stageView.wantsLayer = true
+        stageView.pets = { [unowned self] in self.pets }
+        w.contentView = stageView
+        return w
+    }()
     lazy var store = CatStore { [weak self] in self?.syncCats() }
 
     func applicationDidFinishLaunching(_ n: Notification) {
@@ -1527,6 +1629,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             self?.timer?.invalidate(); self?.timer = nil; self?.updateTimer()
         }
 
+        NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
+            self?.placeStage()
+        }
+        placeStage()
         syncCats()
         updateTimer()
         // First time with no cats of your own: say hello and open the cat maker.
@@ -1575,13 +1681,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         last = uptime()
     }
 
-    var screenArea: NSRect { (NSScreen.screens.first ?? NSScreen.main!).visibleFrame }
+    var screen: NSScreen { NSScreen.screens.first ?? NSScreen.main! }
+    var screenArea: NSRect { screen.visibleFrame }
+
+    /// The stage covers the whole main screen (and follows it when displays change).
+    func placeStage() {
+        let scale = screen.backingScaleFactor
+        if scale != stageScale {
+            stageScale = scale
+            for p in pets { p.frames.removeAll(); p.shown = ""; p.layer?.contentsScale = scale; p.bubbleLayer?.contentsScale = scale; p.shownBubble = nil }
+        }
+        stageFrame = screen.frame
+        stage.setFrame(stageFrame, display: false)
+        if !hidden { stage.orderFrontRegardless() }
+    }
 
     func tick() {
         let now = uptime()
         let dt = CGFloat(min(0.1, now - last)); last = now
         let area = screenArea
+        CATransaction.begin(); CATransaction.setDisableActions(true)
         pets.forEach { $0.update(dt: dt, area: area, now: now) }
+        CATransaction.commit()
+        // let clicks through, except on a cat
+        let m = NSEvent.mouseLocation
+        let overCat = stageView.busy || pets.contains { $0.hitRect.contains(m) }
+        if stage.ignoresMouseEvents == overCat { stage.ignoresMouseEvents = !overCat }
     }
 
     /// Brings the desktop in line with the cats folder: edited cats change in place,
@@ -1593,21 +1718,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         var next: [Pet] = []
         for (i, e) in entries.enumerated() {
             if let p = pets.first(where: { $0.id == e.id && ($0.id != nil || $0.name == e.toon.name) }) {
-                p.toon = e.toon; p.view?.needsDisplay = true
+                p.toon = e.toon
                 next.append(p)
             } else {
                 let x = area.minX + CGFloat(i + 1) * area.width / CGFloat(entries.count + 1) - winW / 2
                 let y = area.maxY - winH - CGFloat(i % 3) * 60
-                next.append(Pet(toon: e.toon, id: e.id, x: x, y: y, show: !hidden))
+                let p = Pet(toon: e.toon, id: e.id, x: x, y: y)
+                stageView.layer?.addSublayer(p.layer!); stageView.layer?.addSublayer(p.bubbleLayer!)
+                next.append(p)
             }
         }
-        for p in pets where !next.contains(where: { $0 === p }) { p.window?.orderOut(nil) }
+        for p in pets where !next.contains(where: { $0 === p }) { p.layer?.removeFromSuperlayer(); p.bubbleLayer?.removeFromSuperlayer() }
         pets = next
     }
 
     /// Starts over: every cat drops in again (used when the size changes).
     func respawn() {
-        pets.forEach { $0.window?.orderOut(nil) }
+        pets.forEach { $0.layer?.removeFromSuperlayer(); $0.bubbleLayer?.removeFromSuperlayer() }
         pets = []
         syncCats()
     }
@@ -1670,7 +1797,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     @objc func toggleHidden() {
         hidden.toggle()
         UserDefaults.standard.set(hidden, forKey: "catsHidden")
-        for p in pets { hidden ? p.window?.orderOut(nil) : p.window?.orderFrontRegardless() }
+        hidden ? stage.orderOut(nil) : stage.orderFrontRegardless()
         updateIcon()
         updateTimer()
     }
